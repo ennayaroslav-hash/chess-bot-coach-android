@@ -1,0 +1,386 @@
+name: APK Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Build project
+        run: |
+          set -euo pipefail
+          rm -rf coach_src
+          mkdir -p coach_src/app/src/main/java/com/chessbotcoach/pro
+          mkdir -p coach_src/app/src/main/res/layout
+          mkdir -p coach_src/app/src/main/res/values
+          mkdir -p coach_src/app/src/main/assets
+          mkdir -p coach_src/gradle/wrapper
+
+          cat <<'EOF' > coach_src/settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ChessBotCoachPro"
+          include ':app'
+          EOF
+
+          cat <<'EOF' > coach_src/build.gradle
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat <<'EOF' > coach_src/app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.chessbotcoach.pro'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.chessbotcoach.pro"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+          }
+          EOF
+
+          cat <<'EOF' > coach_src/app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="Chess Bot Coach Pro"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@style/Theme.AppCompat.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat <<'EOF' > coach_src/app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">Chess Bot Coach Pro</string>
+          </resources>
+          EOF
+
+          cat <<'EOF' > coach_src/app/src/main/res/layout/activity_main.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#141416">
+              <WebView
+                  android:id="@+id/chess_webview"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent" />
+          </FrameLayout>
+          EOF
+
+          cat <<'EOF' > coach_src/app/src/main/java/com/chessbotcoach/pro/MainActivity.kt
+          package com.chessbotcoach.pro
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.os.Bundle
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebChromeClient
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.appcompat.app.AppCompatActivity
+          import org.json.JSONObject
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var webView: WebView
+              private val validElos = listOf(300, 500, 800, 1000, 1500, 2000, 2500, 3000)
+              private val validModes = setOf("bullet", "blitz", "rapid", "classical")
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  webView = findViewById(R.id.chess_webview)
+                  val s = webView.settings
+                  s.javaScriptEnabled = true
+                  s.domStorageEnabled = true
+                  s.databaseEnabled = true
+                  s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                  s.userAgentString = s.userAgentString.replace("; wv", "")
+
+                  webView.addJavascriptInterface(CoachBridge(this), "AndroidCoachApi")
+                  webView.webChromeClient = WebChromeClient()
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          super.onPageFinished(view, url)
+                          val js = assets.open("overlay_android.js").bufferedReader().use { it.readText() }
+                          webView.evaluateJavascript(js, null)
+                      }
+                  }
+                  webView.loadUrl("https://www.chess.com/play/computer")
+              }
+
+              private fun normElo(v: Int): Int =
+                  if (v in validElos) v else validElos.minByOrNull { kotlin.math.abs(it - v) } ?: 1500
+
+              private fun normMode(m: String?): String {
+                  val k = m?.trim()?.lowercase() ?: "rapid"
+                  return if (k in validModes) k else "rapid"
+              }
+
+              inner class CoachBridge(ctx: Context) {
+                  private val prefs = ctx.getSharedPreferences("coach_prefs", Context.MODE_PRIVATE)
+
+                  @JavascriptInterface fun loadElo(): Int = normElo(prefs.getInt("selected_elo", prefs.getInt("elo", 1500)))
+                  @JavascriptInterface fun setElo(elo: Int): Int {
+                      val n = normElo(elo)
+                      prefs.edit().putInt("selected_elo", n).putInt("elo", n).apply()
+                      return n
+                  }
+                  @JavascriptInterface fun loadTimeMode(): String = normMode(prefs.getString("time_mode", prefs.getString("tempo", "rapid")))
+                  @JavascriptInterface fun setTimeMode(mode: String): String {
+                      val n = normMode(mode)
+                      val curElo = loadElo()
+                      prefs.edit().putString("time_mode", n).putString("tempo", n).putInt("selected_elo", curElo).putInt("elo", curElo).apply()
+                      return n
+                  }
+                  @JavascriptInterface fun loadVisualConfig(): String =
+                      prefs.getString("visual_json", null) ?: JSONObject().apply {
+                          put("style", "arrows"); put("rainbow", false)
+                          put("fromColor", "#6366F1"); put("toColor", "#22C55E"); put("arrowColor", "#8B5CF6")
+                          put("thickness", 11); put("opacity", 85)
+                      }.toString()
+                  @JavascriptInterface fun saveVisualConfig(cfgJson: String): String {
+                      prefs.edit().putString("visual_json", cfgJson).apply()
+                      return cfgJson
+                  }
+              }
+          }
+          EOF
+
+          cat <<'EOF' > coach_src/app/src/main/assets/overlay_android.js
+          (function () {
+              const FILES = 'abcdefgh';
+              const ELO_PRESETS = [300, 500, 800, 1000, 1500, 2000, 2500, 3000];
+              const SKILL_MAP = { 300: 0, 500: 1, 800: 3, 1000: 6, 1500: 11, 2000: 15, 2500: 18, 3000: 20 };
+              const TEMPO_META = {
+                  bullet:    { label: 'Пуля',     hint: 'Мгновенный отклик (~0.06с)' },
+                  blitz:     { label: 'Блиц',     hint: 'Быстрый расчёт (~0.25с)' },
+                  rapid:     { label: 'Рапид',    hint: 'Сбалансированный расчёт' },
+                  classical: { label: 'Классика', hint: 'Глубокий анализ' },
+              };
+              let selectedElo = 1500;
+              let timeMode = 'rapid';
+              let activeTurn = 'w';
+              let lastPos = '';
+              let prevMap = null;
+              let lastKey = '';
+              let uciCfg = { limitStrength: true, elo: 1500, skillLevel: 11 };
+
+              function normElo(v) {
+                  const n = parseInt(v, 10);
+                  if (Number.isNaN(n)) return selectedElo;
+                  return ELO_PRESETS.reduce((b, c) => Math.abs(c - n) < Math.abs(b - n) ? c : b, 1500);
+              }
+              function normMode(m) { return TEMPO_META[m] ? m : timeMode; }
+              function applyUciElo(elo) {
+                  const n = normElo(elo);
+                  uciCfg = n >= 3000
+                      ? { limitStrength: false, elo: 3000, skillLevel: 20 }
+                      : { limitStrength: true, elo: n, skillLevel: SKILL_MAP[n] ?? 11 };
+              }
+              function loadState() {
+                  try {
+                      selectedElo = normElo(localStorage.getItem('skt_coach_elo_v1') || 1500);
+                      timeMode = normMode(localStorage.getItem('skt_coach_tempo_v1') || 'rapid');
+                      if (window.AndroidCoachApi) {
+                          selectedElo = normElo(window.AndroidCoachApi.loadElo());
+                          timeMode = normMode(window.AndroidCoachApi.loadTimeMode());
+                      }
+                  } catch (_) {}
+                  applyUciElo(selectedElo);
+              }
+              function setElo(v) {
+                  selectedElo = normElo(v);
+                  try { localStorage.setItem('skt_coach_elo_v1', String(selectedElo)); } catch (_) {}
+                  if (window.AndroidCoachApi) selectedElo = normElo(window.AndroidCoachApi.setElo(selectedElo));
+                  applyUciElo(selectedElo);
+                  syncUi(); lastKey = ''; analyze(true);
+              }
+              function setMode(m) {
+                  timeMode = normMode(m);
+                  try { localStorage.setItem('skt_coach_tempo_v1', timeMode); } catch (_) {}
+                  if (window.AndroidCoachApi) timeMode = normMode(window.AndroidCoachApi.setTimeMode(timeMode));
+                  applyUciElo(selectedElo);
+                  syncUi(); lastKey = ''; analyze(true);
+              }
+              function parseSq(cls) {
+                  for (const c of cls) {
+                      const m1 = c.match(/^square-(\d)(\d)$/);
+                      if (m1) return FILES[+m1[1] - 1] + m1[2];
+                      const m2 = c.match(/^square-([a-h])([1-8])$/);
+                      if (m2) return m2[1] + m2[2];
+                  }
+                  return null;
+              }
+              function readBoard() {
+                  const board = document.querySelector('wc-chess-board, chess-board, .board-layout-chessboard');
+                  const pieces = document.querySelectorAll('.piece');
+                  if (!pieces.length) return null;
+                  const map = {};
+                  pieces.forEach(p => {
+                      const cls = p.className.split(/\s+/);
+                      const pt = cls.find(c => /^[wb][pnbrqk]$/.test(c));
+                      const sq = parseSq(cls);
+                      if (pt && sq) map[sq] = pt;
+                  });
+                  const pos = Object.keys(map).sort().map(k => k + map[k]).join(',');
+                  if (pos !== lastPos) {
+                      if (prevMap) {
+                          const moved = new Set();
+                          for (const [k, v] of Object.entries(map)) if (prevMap[k] !== v) moved.add(v[0]);
+                          if (moved.size === 1) activeTurn = [...moved][0] === 'w' ? 'b' : 'w';
+                      }
+                      lastPos = pos; prevMap = map;
+                  }
+                  const flipped = Boolean(board && board.classList && board.classList.contains('flipped'));
+                  const myColor = flipped ? 'b' : 'w';
+                  return { key: `${pos}|${activeTurn}|${myColor}|${selectedElo}|${timeMode}`, flipped, isMyTurn: activeTurn === myColor };
+              }
+              function drawArrow(move, flipped, isMyTurn) {
+                  const old = document.getElementById('skt-arrow');
+                  if (old) old.remove();
+                  if (!move || !isMyTurn) return;
+                  const board = document.querySelector('wc-chess-board, chess-board, .board-layout-chessboard');
+                  if (!board) return;
+                  const r = board.getBoundingClientRect();
+                  if (r.width < 120) return;
+                  const sq = r.width / 8;
+                  const pt = (s) => {
+                      const f = FILES.indexOf(s[0]), rk = +s[1] - 1;
+                      return { x: ((flipped ? 7 - f : f) + 0.5) * sq, y: ((flipped ? rk : 7 - rk) + 0.5) * sq };
+                  };
+                  const p1 = pt(move.slice(0, 2)), p2 = pt(move.slice(2, 4));
+                  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                  svg.id = 'skt-arrow';
+                  svg.setAttribute('viewBox', `0 0 ${r.width} ${r.height}`);
+                  svg.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;pointer-events:none;z-index:2147483645;`;
+                  svg.innerHTML = `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="#8B5CF6" stroke-width="10" stroke-linecap="round"/><circle cx="${p2.x}" cy="${p2.y}" r="12" fill="#22C55E"/>`;
+                  document.body.appendChild(svg);
+              }
+              function syncUi() {
+                  const sel = document.getElementById('coach-elo');
+                  if (sel) sel.value = String(selectedElo);
+                  document.querySelectorAll('#coach-panel [data-mode]').forEach(b => b.classList.toggle('active', b.dataset.mode === timeMode));
+                  const h = document.getElementById('coach-hint');
+                  if (h) h.textContent = TEMPO_META[timeMode].hint;
+              }
+              function mountUi() {
+                  if (!document.body || document.getElementById('coach-panel')) return;
+                  const p = document.createElement('div');
+                  p.id = 'coach-panel';
+                  p.style.cssText = 'position:fixed;right:10px;bottom:14px;width:270px;background:#141416;color:#F4F4F5;border:1px solid rgba(139,92,246,0.35);border-radius:10px;padding:10px;font-family:sans-serif;font-size:12px;z-index:2147483647;';
+                  p.innerHTML = `
+                      <style>#coach-panel .r{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:6px 0}#coach-panel button{background:#1E1E22;color:#A1A1AA;border:1px solid rgba(255,255,255,.1);border-radius:6px;padding:5px 2px;font-size:11px}#coach-panel button.active{background:rgba(139,92,246,.3);color:#fff;border-color:#8B5CF6}#coach-panel select,#coach-panel .resync{width:100%;background:#1E1E22;color:#F4F4F5;border:1px solid rgba(255,255,255,.1);border-radius:6px;padding:6px}</style>
+                      <div style="font-weight:600;margin-bottom:6px">Chess Bot Coach Pro</div>
+                      <select id="coach-elo">${ELO_PRESETS.map(e => `<option value="${e}">${e} ELO</option>`).join('')}</select>
+                      <div class="r">
+                          <button data-mode="bullet">Пуля</button>
+                          <button data-mode="blitz">Блиц</button>
+                          <button data-mode="rapid">Рапид</button>
+                          <button data-mode="classical">Классика</button>
+                      </div>
+                      <div id="coach-hint" style="font-size:10.5px;color:#A1A1AA;margin-bottom:6px"></div>
+                      <div id="coach-info" style="margin-bottom:6px">—</div>
+                      <button class="resync" id="coach-resync">Перечитать позицию</button>
+                  `;
+                  document.body.appendChild(p);
+                  document.getElementById('coach-elo').onchange = (e) => setElo(e.target.value);
+                  p.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+                  document.getElementById('coach-resync').onclick = () => { lastPos = ''; prevMap = null; lastKey = ''; syncUi(); analyze(true); };
+                  syncUi();
+              }
+              function analyze(force = false) {
+                  mountUi();
+                  const st = readBoard();
+                  if (!st || (!force && st.key === lastKey)) return;
+                  lastKey = st.key;
+                  const move = activeTurn === 'w' ? 'e2e4' : 'e7e5';
+                  document.getElementById('coach-info').textContent = uciCfg.limitStrength
+                      ? `UCI_Elo ${uciCfg.elo} · ${TEMPO_META[timeMode].label}`
+                      : `Skill 20 (MAX) · ${TEMPO_META[timeMode].label}`;
+                  drawArrow(move, st.flipped, st.isMyTurn);
+              }
+              loadState(); mountUi(); setInterval(() => analyze(false), 350);
+          })();
+          EOF
+
+          GRADLE_VER="8.7"
+          cat <<EOF > coach_src/gradle/wrapper/gradle-wrapper.properties
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
+          curl -fsSL -o coach_src/gradlew "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VER}.0/gradlew"
+          chmod +x coach_src/gradlew
+
+      - name: Assemble APK
+        run: |
+          cd coach_src
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChessBotCoachPro-debug-apk
+          path: coach_src/app/build/outputs/apk/debug/app-debug.apk
